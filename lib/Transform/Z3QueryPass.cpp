@@ -1,0 +1,47 @@
+//===----------------------------------------------------------------------===//
+//
+//                                     JFS
+//
+// Copyright 2017-2018 Daniel Liew
+//
+// This file is distributed under the MIT license.
+// See LICENSE.txt for details.
+//
+//===----------------------------------------------------------------------===//
+#include "jfs/Transform/Z3QueryPass.h"
+
+using namespace jfs::core;
+
+namespace jfs {
+namespace transform {
+
+void Z3QueryPass::cancel() {
+  cancelled = true;
+  // Interupt Z3 just in case we are in the middle
+  // of an application.
+  // FIXME: This is racey
+  if (z3Ctx) {
+    ::Z3_interrupt(z3Ctx);
+  }
+}
+
+bool Z3QueryPass::convertModel(jfs::core::Model* m) {
+  // FIXME: We should prevent interruption with a lock.
+
+  // We assume that the sub class stored the Z3ApplyResultHandle
+  // from applying a tactic in `result`.
+  assert(!result.isNull());
+
+  // Is this the right approach? Z3's API applies model conversion for
+  // model intended for each sub-goal. We don't solve that way though so
+  // we have only one model. Just try to iteratively apply model conversion
+  // of the same model for each sub-goal.
+  Z3ModelHandle mh = m->getRepr();
+  assert(!mh.isNull());
+  for (unsigned goalIndex = 0; goalIndex < result.getNumGoals(); ++goalIndex) {
+    result.convertModelForGoalInPlace(goalIndex, mh);
+  }
+  return true;
+}
+}
+}

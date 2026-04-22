@@ -1,0 +1,9 @@
+Systems,DiverFPS,JFSampler,SMTSampler
+AFC,90.9%,84.5%,0.0%
+AP12B,68.6%,54.0%,0.0%
+Regs12B,80.8%,62.3%,0.0%
+TankController,92.5%,75.0%,91.7%
+TCS_1,90.5%,76.8%,59.1%
+TCS_2,99.2%,80.8%,34.2%
+Tustin Integrator,100.0%,80.8%,0.0%
+avg.,88.9%,73.3%,26.4%

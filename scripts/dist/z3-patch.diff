@@ -1,0 +1,394 @@
+diff --git a/scripts/mk_util.py b/scripts/mk_util.py
+index 03256125c..de8c39dd6 100644
+--- a/scripts/mk_util.py
++++ b/scripts/mk_util.py
+@@ -964,6 +964,8 @@ class Component:
+         includes = extract_c_includes(os.path.join(self.src_dir, basename))
+         out.write(os.path.join(self.to_src_dir, basename))
+         for include in includes:
++            if include == 'api_context.h' and (basename == 'model.cpp' or basename == 'model_evaluator.cpp'):
++                continue
+             owner = self.find_file(include, basename)
+             out.write(' %s.node' % os.path.join(owner.build_dir, include))
+ 
+@@ -972,6 +974,8 @@ class Component:
+         fullname = os.path.join(self.src_dir, basename)
+         includes = extract_c_includes(fullname)
+         for include in includes:
++            if include == 'api_context.h' and (basename == 'model.cpp' or basename == 'model_evaluator.cpp'):
++                continue
+             owner = self.find_file(include, fullname)
+             owner.add_h_rule(out, include)
+ 
+diff --git a/src/api/api_tactic.cpp b/src/api/api_tactic.cpp
+index ccb1ce597..eb3a7ef53 100644
+--- a/src/api/api_tactic.cpp
++++ b/src/api/api_tactic.cpp
+@@ -531,4 +531,17 @@ extern "C" {
+         Z3_CATCH_RETURN(0);
+     }
+ 
++    void Z3_API Z3_apply_result_convert_model_in_place(Z3_context c, Z3_apply_result r, unsigned i, Z3_model m) {
++        Z3_TRY;
++        LOG_Z3_apply_result_convert_model(c, r, i, m);
++        RESET_ERROR_CODE();
++        if (i > to_apply_result(r)->m_subgoals.size()) {
++            SET_ERROR_CODE(Z3_IOB);
++            return;
++        }
++        model_ref current_m = to_model_ref(m);
++        if (to_apply_result(r)->m_mc)
++            to_apply_result(r)->m_mc->operator()(current_m, i);
++        Z3_CATCH;
++    }
+ };
+diff --git a/src/api/z3_api.h b/src/api/z3_api.h
+index 064476b9b..bb40b83ee 100644
+--- a/src/api/z3_api.h
++++ b/src/api/z3_api.h
+@@ -5832,6 +5832,7 @@ extern "C" {
+     */
+     Z3_model Z3_API Z3_apply_result_convert_model(Z3_context c, Z3_apply_result r, unsigned i, Z3_model m);
+ 
++    void Z3_API Z3_apply_result_convert_model_in_place(Z3_context c, Z3_apply_result r, unsigned i, Z3_model m);
+     /*@}*/
+ 
+     /** @name Solvers*/
+diff --git a/src/ast/ast_smt_pp.cpp b/src/ast/ast_smt_pp.cpp
+index bad4b1984..4f683c2f2 100644
+--- a/src/ast/ast_smt_pp.cpp
++++ b/src/ast/ast_smt_pp.cpp
+@@ -24,6 +24,7 @@ Revision History:
+ #include "util/vector.h"
+ #include "util/smt2_util.h"
+ #include "ast/ast_smt_pp.h"
++#include "ast/ast_smt2_pp.h"
+ #include "ast/arith_decl_plugin.h"
+ #include "ast/bv_decl_plugin.h"
+ #include "ast/array_decl_plugin.h"
+@@ -381,10 +382,11 @@ class smt_printer {
+             m_out << "(_ bv" << val << " " << bv_size << ")";
+         }
+         else if (m_futil.is_numeral(n, float_val)) {
+-            m_out << "((_ to_fp " <<
+-                float_val.get().get_ebits() << " " <<
+-                float_val.get().get_sbits() << ") RTZ " <<
+-                m_futil.fm().to_string(float_val).c_str() << ")";
++            m_out << mk_ismt2_pp(n, m_manager);
++	    //m_out << "((_ to_fp " <<
++            //    float_val.get().get_ebits() << " " <<
++            //    float_val.get().get_sbits() << ") RTZ " <<
++            //    m_futil.fm().to_string(float_val).c_str() << ")";
+         }
+         else if (m_bvutil.is_bit2bool(n)) {
+             unsigned bit = n->get_decl()->get_parameter(0).get_int();
+diff --git a/src/ast/rewriter/rewriter_def.h b/src/ast/rewriter/rewriter_def.h
+index 2abd6d467..9d7e07d0d 100644
+--- a/src/ast/rewriter/rewriter_def.h
++++ b/src/ast/rewriter/rewriter_def.h
+@@ -20,6 +20,8 @@ Notes:
+ #include "ast/ast_smt2_pp.h"
+ #include "ast/ast_ll_pp.h"
+ 
++void process_coverage(expr_ref & m_r, app * t, ast_manager & m);
++
+ template<typename Config>
+ template<bool ProofGen>
+ void rewriter_tpl<Config>::process_var(var * v) {
+@@ -263,6 +265,7 @@ void rewriter_tpl<Config>::process_app(app * t, frame & fr) {
+             }
+         }
+         br_status st = m_cfg.reduce_app(f, new_num_args, new_args, m_r, m_pr2);
++        process_coverage(m_r, t, m());
+         SASSERT(st != BR_DONE || m().get_sort(m_r) == m().get_sort(t));
+         CTRACE("reduce_app", st != BR_FAILED,
+               tout << mk_bounded_pp(t, m()) << "\n";
+diff --git a/src/model/model.cpp b/src/model/model.cpp
+index 7ac1300de..ec8f197b8 100644
+--- a/src/model/model.cpp
++++ b/src/model/model.cpp
+@@ -16,6 +16,12 @@ Author:
+ Revision History:
+ 
+ --*/
++#include <cstring>
++#include <unordered_map>
++#include <vector>
++#include "util/mpz.h"
++#include "ast/rewriter/bv_rewriter.h"
++#include "api/api_context.h"
+ #include "model/model.h"
+ #include "ast/ast_pp.h"
+ #include "ast/ast_ll_pp.h"
+@@ -25,6 +31,187 @@ Revision History:
+ #include "ast/used_symbols.h"
+ #include "model/model_evaluator.h"
+ 
++Z3_API int coverage_enable = 0;
++Z3_API int coverage_bool = 0;
++Z3_API int coverage_bv = 0;
++Z3_API int coverage_all_bool = 0;
++Z3_API int coverage_all_bv = 0;
++
++Z3_API Z3_ast parse_bv(char const * n, Z3_sort s, Z3_context ctx);
++Z3_API std::string bv_string(Z3_ast ast, Z3_context ctx);
++
++extern std::unordered_map<app*, coverage> covered;
++
++typedef rational numeral;
++
++Z3_ast parse_bv(char const * n, Z3_sort s, Z3_context ctx) {
++    rational result = rational(0);
++    while(*n) {
++        char c = *n;
++        if ('0' <= c && c <= '9') {
++            result *= rational(16);
++            result += rational(c - '0');
++        }
++        else if ('a' <= c && c <= 'f') {
++            result *= rational(16);
++            result += rational(10 + (c - 'a'));
++        }
++
++        ++n;
++    }
++    ast * a = mk_c(ctx)->mk_numeral_core(result, to_sort(s));
++    return of_ast(a);
++}
++
++std::string bv_string(Z3_ast ast, Z3_context ctx) {
++    std::string s;
++    rational val;
++    unsigned sz = 0;
++    unsigned bv_size = 1;
++    mk_c(ctx)->bvutil().is_numeral(to_expr(ast), val, bv_size);
++    if (val.is_neg())
++        val.neg();
++    while (val.is_pos()) {
++        rational c = val % rational(16);
++        val = div(val, rational(16));
++        char n;
++        if (c <= rational(9)) {
++            n = '0' + c.get_unsigned();
++        } else {
++            n = 'a' + (c.get_unsigned() - 10);
++        }
++        s += n;
++        sz+=4;
++    }
++    while (sz < bv_size) {
++        s += '0';
++        sz+=4;
++    }
++    std::reverse(s.begin(), s.end());
++    return s;
++}
++
++bool is_zero_bit(numeral & val, unsigned idx) {
++    if (val.is_zero())
++        return true;
++    div(val, rational::power_of_two(idx), val);
++    return (val % numeral(2)).is_zero();
++}
++
++void process_coverage(expr_ref & m_r, app * t, ast_manager & m) {
++            if (coverage_enable != 2)
++                return;
++            auto res = covered.find(t);
++            if (res == covered.end())
++                return;
++            if (!m_r) {
++                return;
++            }
++            coverage & cov = res->second;
++            params_ref p;
++            bv_rewriter rewriter(m, p);
++            numeral val;
++            unsigned long value;
++            unsigned sz;
++
++            if (m.is_bool(m_r)) {
++                sz = 1;
++                if (m.is_true(m_r))
++                    value = 1;
++                else if (m.is_false(m_r))
++                    value = 0;
++                else
++                    return;
++            } else {
++                bv_util util(m);
++                fpa_util fpa_util(m);
++
++                if (fpa_util.is_float(m_r)){
++                    mpf _mpf;
++
++                    if (!fpa_util.is_numeral(m_r, _mpf)){
++                        return;
++                    }
++
++                    mpf_manager _mpf_manager;
++                    sz = _mpf.get_ebits() + _mpf.get_sbits();
++                    value = 0;
++                    if (sz == 32){
++                        float f = _mpf_manager.to_float(_mpf);
++                        uint32_t bits;
++                        std::memcpy(&bits, &f, sizeof(bits));
++                        value = bits;
++                    } else if (sz == 64){
++                        double f = _mpf_manager.to_double(_mpf);
++                        std::memcpy(&value, &f, sizeof(value));
++                    } else {
++                        return;
++                    }
++                } else {
++                    if (!util.is_bv(m_r))
++                        return;
++                    if (!rewriter.is_numeral(m_r, val, sz)){
++                        return;
++                    }
++
++                    value = val.get_uint64();
++                }
++
++            }
++            if (cov.b.c0.size() == 0) {
++                if (sz == 1) {
++                    ++coverage_all_bool;
++                } else {
++                    coverage_all_bv += sz;
++                }
++                if (sz <= 64) {
++                    cov.s.c0 = 0;
++                    cov.s.c1 = 0;
++                    cov.b.c0.resize(1, false);
++                    cov.b.c1.resize(1, false);
++                } else {
++                    cov.b.c0.resize(sz, false);
++                    cov.b.c1.resize(sz, false);
++                }
++            }
++            if (sz <= 64) {
++                for (unsigned long j = 0; j < sz; ++j) {
++                   if ((value >> j) & 1) {
++                        if (((cov.s.c1 >> j) & 1) == 0) {
++                            cov.s.c1 |= 1ul << j;
++                            if (sz > 1)
++                                ++coverage_bv;
++                            else
++                                ++coverage_bool;
++                        }
++                    } else {
++                        if (((cov.s.c0 >> j) & 1) == 0) {
++                            cov.s.c0 |= 1ul << j;
++                            if (sz > 1)
++                                ++coverage_bv;
++                            else
++                                ++coverage_bool;
++                        }
++                    }
++                }
++            } else {
++                int cur = coverage_bv;
++                for (int j = 0; j < sz; ++j) {
++                    if (is_zero_bit(val, j)) {
++                        if (!cov.b.c0[j]) {
++                            cov.b.c0[j] = true;
++                            ++coverage_bv;
++                        }
++                    } else {
++                        if (!cov.b.c1[j]) {
++                            cov.b.c1[j] = true;
++                            ++coverage_bv;
++                        }
++                    }
++                }
++            }
++}
++
+ model::model(ast_manager & m):
+     model_core(m) {
+ }
+diff --git a/src/model/model.h b/src/model/model.h
+index f6de8ce0e..77731baf5 100644
+--- a/src/model/model.h
++++ b/src/model/model.h
+@@ -23,6 +23,29 @@ Revision History:
+ #include "util/ref.h"
+ #include "ast/ast_translation.h"
+ 
++#include "ast/ast.h"
++//include "z3_macros.h"
++#include <unordered_map>
++#include <vector>
++
++struct coverage_small {
++    unsigned long c0;
++    unsigned long c1;
++};
++
++struct coverage_big {
++    std::vector<bool> c0;
++    std::vector<bool> c1;
++};
++
++struct coverage_struct {
++    struct coverage_small s;
++    struct coverage_big b;
++};
++
++
++typedef struct coverage_struct coverage;
++
+ class model : public model_core {
+ protected:
+     typedef obj_map<sort, ptr_vector<expr>*> sort2universe;
+diff --git a/src/model/model_evaluator.cpp b/src/model/model_evaluator.cpp
+index 32ed1e236..4bf16f309 100644
+--- a/src/model/model_evaluator.cpp
++++ b/src/model/model_evaluator.cpp
+@@ -34,7 +34,10 @@ Revision History:
+ #include "ast/ast_util.h"
+ #include "model/model_smt2_pp.h"
+ #include "ast/rewriter/var_subst.h"
++#include "api/api_context.h"
+ 
++Z3_API std::unordered_map<app*, coverage> covered;
++extern Z3_API int coverage_enable;
+ 
+ struct evaluator_cfg : public default_rewriter_cfg {
+     ast_manager &                   m;
+@@ -562,7 +565,21 @@ void model_evaluator::reset(params_ref const & p) {
+     updt_params(p);
+ }
+ 
++void visit(expr * e) {
++    app * a = to_app(e);
++    coverage cov;
++    auto res = covered.emplace(a, cov);
++    if (!res.second)
++        return;
++    for (int i = 0; i < a->get_num_args(); ++i)
++        visit(a->get_args()[i]);
++}
++
+ void model_evaluator::operator()(expr * t, expr_ref & result) {
++    if (coverage_enable == 1) {
++        visit(t);
++    }
++
+     TRACE("model_evaluator", tout << mk_ismt2_pp(t, m()) << "\n";);
+     m_imp->operator()(t, result);
+     m_imp->expand_value(result);
+diff --git a/src/util/lp/permutation_matrix.h b/src/util/lp/permutation_matrix.h
+index 7cf64a5c7..c1eb931ce 100644
+--- a/src/util/lp/permutation_matrix.h
++++ b/src/util/lp/permutation_matrix.h
+@@ -132,7 +132,7 @@ class permutation_matrix : public tail_matrix<T, X> {
+ 
+         unsigned size() const { return static_cast<unsigned>(m_rev.size()); }
+ 
+-        unsigned * values() const { return m_permutation; }
++        const unsigned * values() const { return &m_permutation[0]; }
+ 
+         void resize(unsigned size) {
+             unsigned old_size = m_permutation.size();
